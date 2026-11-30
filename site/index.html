@@ -1,0 +1,572 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Certificate taker</title>
+  <style>
+    * { box-sizing: border-box; }
+
+    body {
+      display: grid;
+      min-height: 100vh;
+      min-height: 100dvh;
+      margin: 0;
+      padding: 24px;
+      place-items: center;
+      background: #f0f4f1;
+      color: #172823;
+      font: 16px/1.5 system-ui, sans-serif;
+    }
+
+    main {
+      width: min(100%, 430px);
+      padding: clamp(24px, 6vw, 40px);
+      border: 1px solid #d8e2db;
+      border-radius: 24px;
+      background: #fff;
+      box-shadow: 0 16px 44px #183d2910;
+    }
+
+    h1 {
+      margin: 0;
+      font-size: clamp(1.65rem, 5vw, 2rem);
+      letter-spacing: -.04em;
+      line-height: 1.15;
+    }
+
+    .intro { margin: 10px 0 28px; color: #496057; }
+    label { display: block; margin-bottom: 8px; font-weight: 600; }
+
+    .field {
+      display: flex;
+      overflow: hidden;
+      border: 1px solid #aabeb2;
+      border-radius: 10px;
+    }
+
+    .field:focus-within { box-shadow: 0 0 0 3px #176b5338; }
+
+    input, select, button { font: inherit; }
+
+    select {
+      width: 100%;
+      min-height: 48px;
+      border: 1px solid #aabeb2;
+      border-radius: 10px;
+      padding: 8px 12px;
+      background: #fff;
+      color: inherit;
+    }
+
+    #entry-modes, #named-fields { min-width: 0; padding: 0; border: 0; margin: 0; }
+    #entry-modes { margin-bottom: 16px; }
+    #entry-modes legend { margin-bottom: 6px; font-weight: 600; }
+    #entry-modes label { display: inline-flex; align-items: center; gap: 6px; margin: 0 12px 0 0; }
+    #entry-modes input { flex: none; min-height: 0; margin: 0; padding: 0; accent-color: #176149; }
+    #entry-modes input:focus-visible { outline: 2px solid #176b53; outline-offset: 2px; }
+    #course { margin-bottom: 20px; }
+    #course-from-url { margin-bottom: 16px; }
+    #url-message { margin: 6px 0 0; color: #496057; font-size: .875rem; }
+    #url-message:empty { margin: 0; }
+    #course-url[aria-invalid="true"] { box-shadow: inset 0 0 0 2px #9e342e; }
+    #course-from-url input {
+      width: 100%;
+      min-height: 40px;
+      border: 1px solid #aabeb2;
+      border-radius: 8px;
+      margin-bottom: 10px;
+    }
+    #course-from-url input:focus-visible { outline: 2px solid #176b53; }
+    #course-from-url input:read-only { background: #f0f4f1; }
+    #course-from-url button {
+      padding: 7px 12px;
+      border: 1px solid #aabeb2;
+      border-radius: 8px;
+      background: #f7faf8;
+      color: #245545;
+    }
+
+    input {
+      flex: 1;
+      min-width: 0;
+      min-height: 48px;
+      padding: 10px 12px;
+      border: 0;
+      outline: none;
+      background: #fff;
+      color: inherit;
+    }
+
+    button { cursor: pointer; }
+    button:focus-visible { outline: 2px solid #176b53; outline-offset: 3px; }
+
+    .field button {
+      min-width: 60px;
+      border: 0;
+      border-left: 1px solid #d8e2db;
+      background: #f7faf8;
+      color: #245545;
+      font-size: .875rem;
+      font-weight: 600;
+    }
+
+    .field button:hover { background: #ebf3ee; }
+    .field button:focus-visible { outline-offset: -4px; }
+
+    #submit {
+      width: 100%;
+      min-height: 48px;
+      margin-top: 16px;
+      padding: 10px 16px;
+      border: 0;
+      border-radius: 10px;
+      background: #176149;
+      color: #fff;
+      font-weight: 650;
+    }
+
+    #submit:hover:not(:disabled) { background: #104d39; }
+    #submit:disabled { opacity: .7; cursor: wait; }
+    #automate {
+      width: 100%;
+      min-height: 48px;
+      margin-top: 10px;
+      padding: 10px 16px;
+      border: 1px solid #176149;
+      border-radius: 10px;
+      background: #fff;
+      color: #176149;
+      font-weight: 650;
+    }
+    #automate:hover:not(:disabled) { background: #ebf3ee; }
+    #automate:disabled { opacity: .55; cursor: not-allowed; }
+    #check-progress:not([hidden]) { display: flex; align-items: center; gap: 10px; margin-top: 16px; }
+    #check-progress progress { flex: 1; min-width: 0; height: 10px; accent-color: #176149; }
+    #check-percent { font-size: .875rem; font-variant-numeric: tabular-nums; }
+    #status { margin: 12px 0 0; color: #496057; font-size: .875rem; }
+    #status:empty { margin: 0; }
+    #status[data-state="error"] { color: #9e342e; }
+    #status[data-state="success"] { color: #176149; }
+    #course-progress { padding: 12px; max-height: 260px; overflow: auto; background: #f0f4f1; border-radius: 10px; }
+    #automation-output { padding: 12px; max-height: 260px; overflow: auto; background: #f0f4f1; border-radius: 10px; white-space: pre-wrap; }
+    #certificate-link { display: inline-block; margin-top: 12px; color: #176149; font-weight: 650; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Certificate taker</h1>
+    <p class="intro">Choose a course and enter your bearer token to check progress or complete the course.</p>
+
+    <fieldset id="entry-modes">
+      <legend>Add a course</legend>
+      <label><input type="radio" name="entry-mode" id="url-only-mode" checked> URL only</label>
+      <label><input type="radio" name="entry-mode" id="named-mode"> Name and URL</label>
+    </fieldset>
+    <form id="course-from-url" novalidate>
+      <label for="course-url">Course or lesson URL</label>
+      <input id="course-url" type="url" placeholder="Paste the course link"
+        aria-describedby="url-message" autocomplete="off" spellcheck="false">
+      <fieldset id="named-fields" aria-label="Course details" hidden disabled>
+        <label for="new-course-name">Course name</label>
+        <input id="new-course-name" required pattern=".*\S.*">
+        <label for="new-course-id">Course ID</label>
+        <input id="new-course-id" placeholder="From the URL, or enter an ID" required spellcheck="false">
+      </fieldset>
+      <button id="save-course" type="submit">Use link</button>
+      <p id="url-message" role="status"></p>
+    </form>
+
+    <label for="course">Course</label>
+    <select id="course" name="course_id" form="token-form">
+      <option value="">Choose a course</option>
+    </select>
+    <input type="hidden" id="selected-course-name" name="course_name" form="token-form">
+
+    <form id="token-form">
+      <label for="token">Bearer token</label>
+      <div class="field">
+        <input id="token" type="password" autocomplete="off" spellcheck="false"
+          autocapitalize="none" required>
+        <button id="visibility" type="button" aria-label="Show token" aria-controls="token">Show</button>
+      </div>
+      <button id="submit" type="submit">Check course progress</button>
+      <button id="automate" type="button" disabled>
+        Complete activities and request certificate
+      </button>
+      <div id="check-progress" hidden>
+        <progress id="check-bar" max="100" aria-label="Status check progress"></progress>
+        <span id="check-percent" aria-hidden="true"></span>
+      </div>
+      <p id="status" role="status"></p>
+      <pre id="course-progress" hidden></pre>
+      <pre id="automation-output" hidden></pre>
+      <a id="certificate-link" hidden download>Download certificate PDF</a>
+    </form>
+  </main>
+
+  <script>
+    const courseSelect = document.querySelector("#course");
+    const courseName = document.querySelector("#selected-course-name");
+    const urlForm = document.querySelector("#course-from-url");
+    const urlInput = document.querySelector("#course-url");
+    const urlMessage = document.querySelector("#url-message");
+    const modes = document.querySelector("#entry-modes");
+    const namedMode = document.querySelector("#named-mode");
+    const namedFields = document.querySelector("#named-fields");
+    const saveButton = document.querySelector("#save-course");
+    const idInput = document.querySelector("#new-course-id");
+    const nameInput = document.querySelector("#new-course-name");
+    const storageKey = "certificate-taker.courses";
+
+    function setOption(id, name) {
+      let option = Array.from(courseSelect.options).find(item => item.value === id);
+      if (!option) {
+        option = new Option(name, id);
+        courseSelect.add(option);
+      }
+      option.text = name;
+      option.label = name === `Course ${id}` ? name : `${name} (${id})`;
+    }
+
+    function hasCourse(id) {
+      return Array.from(courseSelect.options).some(option => option.value === id);
+    }
+
+    function syncCourse() {
+      courseName.value = courseSelect.value ? courseSelect.selectedOptions[0].text : "";
+    }
+
+    const savedCourses = [];
+    try {
+      const stored = JSON.parse(localStorage.getItem(storageKey));
+      if (Array.isArray(stored)) {
+        for (const item of stored) {
+          if (typeof item?.id === "string" && item.id && typeof item.name === "string" &&
+              item.name) {
+            setOption(item.id, item.name);
+            savedCourses.push({ id: item.id, name: item.name });
+          }
+        }
+      }
+    } catch {
+      // Courses added in this tab still work when browser storage is unavailable.
+    }
+
+    syncCourse();
+
+    function clearCourseLink() {
+      urlForm.reset();
+      idInput.readOnly = false;
+      idInput.setCustomValidity("");
+      urlInput.removeAttribute("aria-invalid");
+      urlMessage.textContent = "";
+    }
+
+    courseSelect.addEventListener("change", () => {
+      syncCourse();
+      clearCourseLink();
+    });
+
+    function saveCourse(id, name) {
+      setOption(id, name);
+      const saved = savedCourses.find(course => course.id === id);
+      if (saved) saved.name = name;
+      else savedCourses.push({ id, name });
+      try {
+        localStorage.setItem(storageKey, JSON.stringify(savedCourses));
+      } catch {
+        // The new option remains available for this session.
+      }
+      courseSelect.options[0].text = "Choose a course";
+    }
+
+    function selectCourse(id) {
+      courseSelect.value = id;
+      syncCourse();
+      if (!submit.disabled) clearResult();
+    }
+
+    function courseIdFromUrl(value) {
+      try {
+        const url = new URL(value.trim());
+        const ids = url.searchParams.getAll("courseId");
+        if (["https:", "http:"].includes(url.protocol) && ids.length === 1) return ids[0].trim();
+      } catch {
+        // A partial URL has no usable course ID.
+      }
+      return "";
+    }
+
+    function updateIdField() {
+      const hasUrl = Boolean(urlInput.value.trim());
+      if (hasUrl || idInput.readOnly) idInput.value = courseIdFromUrl(urlInput.value);
+      idInput.readOnly = hasUrl;
+      idInput.setCustomValidity("");
+    }
+
+    function updateMode() {
+      namedFields.hidden = !namedMode.checked;
+      namedFields.disabled = !namedMode.checked;
+      saveButton.textContent = namedMode.checked ? "Add and select" : "Use link";
+      urlInput.removeAttribute("aria-invalid");
+      urlMessage.textContent = "";
+      updateIdField();
+    }
+    modes.addEventListener("change", updateMode);
+    updateMode();
+
+    function submitCourse() {
+      const url = urlInput.value.trim();
+      const fromUrl = courseIdFromUrl(url);
+      if (!fromUrl && (url || !namedMode.checked)) {
+        urlInput.setAttribute("aria-invalid", "true");
+        urlMessage.textContent = "Paste a full link with one courseId, such as ?courseId=114.";
+        return;
+      }
+      const id = fromUrl || idInput.value.trim();
+      if (namedMode.checked) {
+        if (fromUrl) idInput.value = fromUrl;
+        if (!fromUrl && !/^[\w-]+$/.test(id)) {
+          idInput.setCustomValidity("Use letters, numbers, hyphens or underscores for the course ID.");
+        }
+        if (!urlForm.reportValidity()) return;
+        saveCourse(id, nameInput.value.trim());
+      } else if (!hasCourse(id)) {
+        saveCourse(id, `Course ${id}`);
+      }
+      selectCourse(id);
+      urlInput.removeAttribute("aria-invalid");
+      urlMessage.textContent = `Selected course ID ${id}.`;
+    }
+
+    urlForm.addEventListener("submit", (event) => {
+      event.preventDefault();
+      submitCourse();
+    });
+    urlInput.addEventListener("input", (event) => {
+      urlInput.removeAttribute("aria-invalid");
+      urlMessage.textContent = "";
+      updateIdField();
+      if (!namedMode.checked && event.inputType === "insertFromPaste") submitCourse();
+    });
+
+    idInput.addEventListener("input", () => idInput.setCustomValidity(""));
+
+    const form = document.querySelector("#token-form");
+    const token = document.querySelector("#token");
+    const visibility = document.querySelector("#visibility");
+    const submit = document.querySelector("#submit");
+    const automate = document.querySelector("#automate");
+    const statusMessage = document.querySelector("#status");
+    const progressArea = document.querySelector("#check-progress");
+    const progressBar = document.querySelector("#check-bar");
+    const progressPercent = document.querySelector("#check-percent");
+    const result = document.querySelector("#course-progress");
+    const automationOutput = document.querySelector("#automation-output");
+    const certificateLink = document.querySelector("#certificate-link");
+
+    function canAutomate() {
+      return Boolean(token.value.trim()) && /^\d+$/.test(courseSelect.value) &&
+        Number.isSafeInteger(Number(courseSelect.value)) && Number(courseSelect.value) > 0;
+    }
+
+    function syncAutomationButton() {
+      automate.disabled = submit.disabled || !canAutomate();
+    }
+
+    function showProgress(percent) {
+      progressArea.hidden = false;
+      if (percent === undefined) {
+        progressBar.removeAttribute("value");
+        progressPercent.textContent = "";
+      } else {
+        progressBar.value = percent;
+        progressPercent.textContent = `${percent}%`;
+      }
+    }
+
+    function showStatus(message, state = "") {
+      statusMessage.textContent = message;
+      statusMessage.dataset.state = state;
+      if (!message || state === "error") progressArea.hidden = true;
+      if (state === "success") showProgress(100);
+    }
+
+    function clearResult() {
+      result.hidden = true;
+      result.textContent = "";
+      automationOutput.hidden = true;
+      automationOutput.textContent = "";
+      certificateLink.hidden = true;
+      certificateLink.removeAttribute("href");
+      showStatus("");
+      syncAutomationButton();
+    }
+
+    token.addEventListener("input", clearResult);
+    courseSelect.addEventListener("change", clearResult);
+
+    visibility.addEventListener("click", () => {
+      const reveal = token.type === "password";
+      token.type = reveal ? "text" : "password";
+      visibility.textContent = reveal ? "Hide" : "Show";
+      visibility.setAttribute("aria-label", reveal ? "Hide token" : "Show token");
+    });
+
+    async function readProgress(response) {
+      const size = Number(response.headers.get("Content-Length"));
+      const knownSize = Number.isSafeInteger(size) && size > 0;
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let received = 0;
+      let body = "";
+      if (knownSize) showProgress(0);
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        body += decoder.decode(value, { stream: true });
+        received += value.byteLength;
+        if (knownSize) showProgress(Math.min(99, Math.floor(received / size * 100)));
+      }
+      return JSON.parse(body + decoder.decode());
+    }
+
+    async function pollAutomation(jobId) {
+      while (true) {
+        await new Promise(resolve => setTimeout(resolve, 2000));
+        const response = await fetch(`/api/automation-status?jobId=${encodeURIComponent(jobId)}`, {
+          cache: "no-store",
+          credentials: "omit",
+          signal: AbortSignal.timeout(15000),
+        });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || "Could not read automation status.");
+        if (data.status === "completed" || data.status === "failed") return data;
+        showStatus("The course is still being completed…");
+      }
+    }
+
+    automate.addEventListener("click", async () => {
+      if (!canAutomate() || automate.disabled) return;
+      if (!confirm("This will complete the course activities, submit the quiz, and request a certificate. Continue?")) {
+        return;
+      }
+
+      const value = token.value.trim();
+      const courseId = Number(courseSelect.value);
+      submit.disabled = true;
+      automate.disabled = true;
+      token.disabled = true;
+      courseSelect.disabled = true;
+      showProgress();
+      showStatus("Completing activities and preparing the certificate…");
+      try {
+        const response = await fetch("/api/automate-course", {
+          method: "POST",
+          headers: { Authorization: `Bearer ${value}`, "Content-Type": "application/json" },
+          body: JSON.stringify({ courseId, confirm: true }),
+          cache: "no-store",
+          credentials: "omit",
+          redirect: "error",
+          signal: AbortSignal.timeout(180000),
+        });
+        let data = await response.json();
+        if (!response.ok) {
+          showStatus(`HTTP ${response.status}. ${data.error || "The automation failed."}`, "error");
+          return;
+        }
+        if (response.status === 202 && data.jobId) data = await pollAutomation(data.jobId);
+        if (data.output) {
+          automationOutput.textContent = data.output;
+          automationOutput.hidden = false;
+        }
+        if (data.certificateUrl) {
+          certificateLink.href = data.certificateUrl;
+          certificateLink.hidden = false;
+        }
+        if (data.status === "failed") {
+          showStatus(data.error || "The automation failed.", "error");
+          return;
+        }
+        showStatus(data.message || "Course automation completed.", "success");
+      } catch (error) {
+        const message = error.name === "TimeoutError"
+          ? "The course automation is taking too long. Check the LMS account before retrying."
+          : "Couldn’t complete the course. Check that the Python server is running.";
+        showStatus(message, "error");
+      } finally {
+        submit.disabled = false;
+        automate.disabled = false;
+        token.disabled = false;
+        courseSelect.disabled = false;
+        syncAutomationButton();
+      }
+    });
+
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      if (submit.disabled) return;
+
+      clearResult();
+      const value = token.value.trim();
+      if (!value) {
+        showStatus("Enter your bearer token.", "error");
+        token.focus();
+        return;
+      }
+
+      if (location.origin !== "http://127.0.0.1:8765") {
+        showStatus("Start Python with --web and open http://127.0.0.1:8765.", "error");
+        return;
+      }
+      const courseId = Number(courseSelect.value);
+      if (!/^\d+$/.test(courseSelect.value) || !Number.isSafeInteger(courseId) || courseId < 1) {
+        showStatus("Choose a course with a numeric ID.", "error");
+        courseSelect.focus();
+        return;
+      }
+
+      submit.disabled = true;
+      automate.disabled = true;
+      token.disabled = true;
+      courseSelect.disabled = true;
+      showProgress();
+      showStatus("Waiting for the API…");
+      try {
+        const response = await fetch("/api/course-progress", {
+          method: "POST",
+          headers: { Authorization: `Bearer ${value}`, "Content-Type": "application/json" },
+          body: JSON.stringify({ courseId }),
+          cache: "no-store",
+          credentials: "omit",
+          redirect: "error",
+          signal: AbortSignal.timeout(25000),
+        });
+        if (!response.ok) {
+          const { error } = await response.json();
+          showStatus(`HTTP ${response.status}. ${error}`, "error");
+          return;
+        }
+        showStatus("Reading the response…");
+        const progress = await readProgress(response);
+        result.textContent = JSON.stringify(progress, null, 2);
+        result.hidden = false;
+        showStatus(`Progress for course ${courseId} loaded. Please check your account.`, "success");
+      } catch (error) {
+        const message = error.name === "TimeoutError"
+          ? "The API took too long to respond. Try again."
+          : "Couldn’t load course progress. Check that the Python server is running.";
+        showStatus(message, "error");
+      } finally {
+        submit.disabled = false;
+        token.disabled = false;
+        courseSelect.disabled = false;
+        syncAutomationButton();
+      }
+    });
+
+    syncAutomationButton();
+  </script>
+</body>
+</html>
