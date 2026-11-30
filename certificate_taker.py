@@ -6,16 +6,25 @@ Read-only progress check:
 
 Write operations (activities, quiz, certificate):
     python3 certificate_taker.py COURSE_ID --automate --token-file token.txt --yes
+
+Local browser setup:
+    python3 certificate_taker.py --init-admin
+    python3 certificate_taker.py --web
 """
 import argparse
+import base64
 import contextlib
 import getpass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import hashlib
+import hmac
 import io
 import json
 from pathlib import Path
+import queue
 import re
 import secrets
+import sqlite3
 import socket
 import ssl
 import threading
@@ -33,6 +42,137 @@ WEB_HOST = f"127.0.0.1:{WEB_PORT}"
 WEB_ORIGIN = f"http://{WEB_HOST}"
 AUTOMATION_JOBS = {}
 AUTOMATION_JOBS_LOCK = threading.Lock()
+AUTOMATION_QUEUE = queue.Queue()
+QUEUE_WORKERS_STARTED = False
+QUEUE_WORKERS_LOCK = threading.Lock()
+SESSIONS = {}
+SESSIONS_LOCK = threading.Lock()
+AUTH_DB_PATH = Path(__file__).resolve().parent / "certificate_taker_auth.sqlite3"
+SESSION_TTL_SECONDS = 8 * 60 * 60
+PASSWORD_ITERATIONS = 240_000
+
+
+def auth_db():
+    connection = sqlite3.connect(AUTH_DB_PATH, timeout=5)
+    connection.row_factory = sqlite3.Row
+    connection.execute("""
+        CREATE TABLE IF NOT EXISTS users (
+            username TEXT PRIMARY KEY,
+            password_hash TEXT NOT NULL,
+            role TEXT NOT NULL CHECK (role IN ('user', 'admin')),
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
+    connection.commit()
+    return connection
+
+
+def normalise_username(username: str) -> str:
+    username = username.strip().lower()
+    if not re.fullmatch(r"[a-z0-9_.-]{3,64}", username):
+        raise ValueError("Username must be 3–64 characters: letters, numbers, ., _, or -.")
+    return username
+
+
+def password_hash(password: str, salt: bytes | None = None) -> str:
+    if not isinstance(password, str) or len(password) < 10:
+        raise ValueError("Password must contain at least 10 characters.")
+    salt = salt or secrets.token_bytes(16)
+    derived = hashlib.pbkdf2_hmac(
+        "sha256", password.encode("utf-8"), salt, PASSWORD_ITERATIONS
+    )
+    return "pbkdf2_sha256${}${}${}".format(
+        PASSWORD_ITERATIONS,
+        base64.urlsafe_b64encode(salt).decode("ascii"),
+        base64.urlsafe_b64encode(derived).decode("ascii"),
+    )
+
+
+def password_matches(password: str, encoded: str) -> bool:
+    try:
+        algorithm, iterations, salt_text, digest_text = encoded.split("$", 3)
+        if algorithm != "pbkdf2_sha256":
+            return False
+        salt = base64.urlsafe_b64decode(salt_text.encode("ascii"))
+        expected = base64.urlsafe_b64decode(digest_text.encode("ascii"))
+        actual = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, int(iterations))
+        return hmac.compare_digest(actual, expected)
+    except (ValueError, TypeError):
+        return False
+
+
+def create_account(username: str, password: str, role: str = "user"):
+    username = normalise_username(username)
+    if role not in {"user", "admin"}:
+        raise ValueError("Role must be user or admin.")
+    connection = auth_db()
+    try:
+        connection.execute(
+            "INSERT INTO users (username, password_hash, role) VALUES (?, ?, ?)",
+            (username, password_hash(password), role),
+        )
+        connection.commit()
+    except sqlite3.IntegrityError as error:
+        raise ValueError(f"Username already exists: {username}") from error
+    finally:
+        connection.close()
+
+
+def authenticate(username: str, password: str):
+    try:
+        username = normalise_username(username)
+    except ValueError:
+        return None
+    connection = auth_db()
+    try:
+        row = connection.execute(
+            "SELECT username, password_hash, role FROM users WHERE username = ?",
+            (username,),
+        ).fetchone()
+    finally:
+        connection.close()
+    if row and password_matches(password, row["password_hash"]):
+        return {"username": row["username"], "role": row["role"]}
+    return None
+
+
+def issue_session(account: dict) -> str:
+    token = secrets.token_urlsafe(32)
+    with SESSIONS_LOCK:
+        SESSIONS[token] = {
+            **account,
+            "expires": time.time() + SESSION_TTL_SECONDS,
+        }
+    return token
+
+
+def session_account(token: str | None):
+    if not token:
+        return None
+    with SESSIONS_LOCK:
+        account = SESSIONS.get(token)
+        if account and account["expires"] > time.time():
+            return dict(account)
+        if account:
+            SESSIONS.pop(token, None)
+    return None
+
+
+def cookie_session(headers) -> str | None:
+    cookies = headers.get("Cookie", "")
+    for item in cookies.split(";"):
+        name, separator, value = item.strip().partition("=")
+        if separator and name == "session":
+            return value
+    return None
+
+
+def account_count() -> int:
+    connection = auth_db()
+    try:
+        return connection.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+    finally:
+        connection.close()
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -319,20 +459,16 @@ def automate_course(course_id: int, token: str, output_dir: Path = Path(".")) ->
     return 0
 
 
-def start_automation_job(course_id: int, token: str) -> str:
-    """Start browser automation in a background thread and return its local job ID."""
-    job_id = secrets.token_urlsafe(18)
-    with AUTOMATION_JOBS_LOCK:
-        AUTOMATION_JOBS[job_id] = {"status": "queued", "output": ""}
-
-    def worker():
+def automation_worker():
+    while True:
+        job_id, course_id, token = AUTOMATION_QUEUE.get()
         output = io.StringIO()
         with AUTOMATION_JOBS_LOCK:
             AUTOMATION_JOBS[job_id]["status"] = "running"
         try:
             with contextlib.redirect_stdout(output):
                 automate_course(course_id, token, Path(__file__).resolve().parent)
-        except (OSError, AutomationError, urllib.error.URLError, TimeoutError) as error:
+        except Exception as error:
             state = {"status": "failed", "error": str(error), "output": output.getvalue()}
         else:
             state = {"status": "completed", "output": output.getvalue()}
@@ -340,9 +476,36 @@ def start_automation_job(course_id: int, token: str) -> str:
             if certificate_path.is_file():
                 state["certificateUrl"] = f"/api/certificate?courseId={course_id}"
         with AUTOMATION_JOBS_LOCK:
+            old_state = AUTOMATION_JOBS.get(job_id, {})
+            state.update({key: old_state[key] for key in ("owner", "courseId", "createdAt")
+                          if key in old_state})
             AUTOMATION_JOBS[job_id] = state
+        AUTOMATION_QUEUE.task_done()
 
-    threading.Thread(target=worker, name=f"automation-{job_id}", daemon=True).start()
+
+def start_queue_workers():
+    global QUEUE_WORKERS_STARTED
+    with QUEUE_WORKERS_LOCK:
+        if QUEUE_WORKERS_STARTED:
+            return
+        thread = threading.Thread(target=automation_worker, name="automation-queue", daemon=True)
+        thread.start()
+        QUEUE_WORKERS_STARTED = True
+
+
+def start_automation_job(course_id: int, token: str, owner: str = "local") -> str:
+    """Queue browser automation and return its local job ID."""
+    job_id = secrets.token_urlsafe(18)
+    with AUTOMATION_JOBS_LOCK:
+        AUTOMATION_JOBS[job_id] = {
+            "status": "queued",
+            "output": "",
+            "owner": owner,
+            "courseId": course_id,
+            "createdAt": int(time.time()),
+        }
+    start_queue_workers()
+    AUTOMATION_QUEUE.put((job_id, course_id, token))
     return job_id
 
 
@@ -381,7 +544,7 @@ def lms_connection_error(error: urllib.error.URLError | TimeoutError) -> str:
 class CourseProgressHandler(BaseHTTPRequestHandler):
     timeout = 8
 
-    def reply(self, status: int, body: bytes, content_type: str):
+    def reply(self, status: int, body: bytes, content_type: str, extra_headers=None):
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
@@ -390,17 +553,70 @@ class CourseProgressHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Security-Policy",
                          "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
                          "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+        for name, value in extra_headers or []:
+            self.send_header(name, value)
         self.end_headers()
         self.wfile.write(body)
 
-    def reply_json(self, status: int, data):
-        self.reply(status, json.dumps(data).encode(), "application/json")
+    def reply_json(self, status: int, data, extra_headers=None):
+        self.reply(status, json.dumps(data).encode(), "application/json", extra_headers)
+
+    def redirect(self, location: str):
+        self.reply(303, b"", "text/plain", [("Location", location)])
+
+    def account(self):
+        return session_account(cookie_session(self.headers))
+
+    def require_account(self, role: str | None = None):
+        account = self.account()
+        if not account or (role and account["role"] != role):
+            self.reply_json(401 if not account else 403,
+                            {"error": "Login required." if not account else "Admin access required."})
+            return None
+        return account
 
     def do_GET(self):
         if self.headers.get("Host") != WEB_HOST:
             self.reply_json(404, {"error": "Page not found."})
             return
         parsed = urllib.parse.urlsplit(self.path)
+        if parsed.path == "/login":
+            page = Path(__file__).resolve().parent / "site" / "login.html"
+            self.reply(200, page.read_bytes(), "text/html; charset=utf-8")
+            return
+        if parsed.path == "/admin":
+            account = self.account()
+            if not account:
+                self.redirect("/login")
+                return
+            if account["role"] != "admin":
+                self.redirect("/")
+                return
+            page = Path(__file__).resolve().parent / "site" / "admin.html"
+            self.reply(200, page.read_bytes(), "text/html; charset=utf-8")
+            return
+        if parsed.path == "/api/auth/me":
+            account = self.account()
+            if not account:
+                self.reply_json(401, {"error": "Login required."})
+                return
+            self.reply_json(200, {"username": account["username"], "role": account["role"]})
+            return
+        if parsed.path == "/api/admin/jobs":
+            if not self.require_account("admin"):
+                return
+            with AUTOMATION_JOBS_LOCK:
+                jobs = [dict(job, jobId=job_id) for job_id, job in AUTOMATION_JOBS.items()]
+            jobs.sort(key=lambda job: job.get("createdAt", 0), reverse=True)
+            self.reply_json(200, {"queued": AUTOMATION_QUEUE.qsize(), "jobs": jobs})
+            return
+        if parsed.path == "/":
+            if not self.account():
+                self.redirect("/login")
+                return
+            page = Path(__file__).resolve().parent / "site" / "index.html"
+            self.reply(200, page.read_bytes(), "text/html; charset=utf-8")
+            return
         if parsed.path == "/api/automation-status":
             values = urllib.parse.parse_qs(parsed.query).get("jobId", [])
             if len(values) != 1 or not re.fullmatch(r"[A-Za-z0-9_-]+", values[0]):
@@ -411,9 +627,17 @@ class CourseProgressHandler(BaseHTTPRequestHandler):
             if job is None:
                 self.reply_json(404, {"error": "Automation job not found."})
                 return
+            account = self.require_account()
+            if not account:
+                return
+            if account["role"] != "admin" and job.get("owner") != account["username"]:
+                self.reply_json(403, {"error": "You cannot view this job."})
+                return
             self.reply_json(200, job)
             return
         if parsed.path == "/api/certificate":
+            if not self.require_account():
+                return
             values = urllib.parse.parse_qs(parsed.query).get("courseId", [])
             if len(values) != 1 or not values[0].isdigit() or int(values[0]) < 1:
                 self.reply_json(400, {"error": "Choose a valid course ID."})
@@ -424,29 +648,69 @@ class CourseProgressHandler(BaseHTTPRequestHandler):
                 return
             self.reply(200, certificate_path.read_bytes(), "application/pdf")
             return
-        if parsed.path != "/":
-            self.reply_json(404, {"error": "Page not found."})
-            return
-        page = Path(__file__).resolve().parent / "site" / "index.html"
-        self.reply(200, page.read_bytes(), "text/html; charset=utf-8")
+        self.reply_json(404, {"error": "Page not found."})
 
     def do_POST(self):
-        if self.path not in {"/api/course-progress", "/api/automate-course"}:
+        if self.path not in {
+            "/api/auth/login", "/api/auth/logout", "/api/admin/users",
+            "/api/course-progress", "/api/automate-course",
+        }:
             self.reply_json(404, {"error": "Page not found."})
             return
         if self.headers.get("Host") != WEB_HOST or self.headers.get("Origin") != WEB_ORIGIN:
             self.reply_json(403, {"error": "Open the HTML from the local Python server."})
             return
 
-        bearer = re.fullmatch(r"Bearer ([A-Za-z0-9._~+/-]+=*)", self.headers.get("Authorization", ""))
-        if not bearer:
-            self.reply_json(400, {"error": "Enter a valid bearer token."})
+        if self.path == "/api/auth/logout":
+            token = cookie_session(self.headers)
+            with SESSIONS_LOCK:
+                SESSIONS.pop(token, None)
+            self.reply_json(200, {"message": "Logged out."}, [
+                ("Set-Cookie", "session=; Max-Age=0; HttpOnly; SameSite=Strict; Path=/"),
+            ])
             return
+
         try:
             length = int(self.headers.get("Content-Length", "0"))
             if not 0 < length <= 4096 or self.headers.get_content_type() != "application/json":
                 raise ValueError
             request_data = json.loads(self.rfile.read(length))
+            if not isinstance(request_data, dict):
+                raise ValueError
+        except (ValueError, TypeError, json.JSONDecodeError):
+            self.reply_json(400, {"error": "Send a valid JSON request."})
+            return
+
+        if self.path == "/api/auth/login":
+            account = authenticate(request_data.get("username", ""), request_data.get("password", ""))
+            if not account:
+                self.reply_json(401, {"error": "Invalid username or password."})
+                return
+            session = issue_session(account)
+            self.reply_json(200, account, [
+                ("Set-Cookie", f"session={session}; Max-Age={SESSION_TTL_SECONDS}; HttpOnly; SameSite=Strict; Path=/"),
+            ])
+            return
+
+        if self.path == "/api/admin/users":
+            if not self.require_account("admin"):
+                return
+            try:
+                create_account(request_data.get("username", ""), request_data.get("password", ""), "user")
+            except ValueError as error:
+                self.reply_json(400, {"error": str(error)})
+                return
+            self.reply_json(201, {"message": "User account created."})
+            return
+
+        bearer = re.fullmatch(r"Bearer ([A-Za-z0-9._~+/-]+=*)", self.headers.get("Authorization", ""))
+        if not bearer:
+            self.reply_json(400, {"error": "Enter a valid bearer token."})
+            return
+        account = self.require_account()
+        if not account:
+            return
+        try:
             course_id = request_data["courseId"]
             if type(course_id) is not int or course_id < 1:
                 raise ValueError
@@ -458,7 +722,7 @@ class CourseProgressHandler(BaseHTTPRequestHandler):
             return
 
         if self.path == "/api/automate-course":
-            job_id = start_automation_job(course_id, bearer[1])
+            job_id = start_automation_job(course_id, bearer[1], account["username"])
             self.reply_json(202, {
                 "message": "Course automation started.",
                 "jobId": job_id,
@@ -487,8 +751,11 @@ class CourseProgressHandler(BaseHTTPRequestHandler):
 
 
 def serve() -> int:
+    auth_db()
     with ThreadingHTTPServer(("127.0.0.1", WEB_PORT), CourseProgressHandler) as server:
         print(f"Open {WEB_ORIGIN} in your browser.", flush=True)
+        if account_count() == 0:
+            print("No accounts exist. Stop the server and run --init-admin first.", flush=True)
         try:
             server.serve_forever()
         except KeyboardInterrupt:
@@ -502,6 +769,7 @@ def main() -> int:
     )
     parser.add_argument("course_id", type=int, nargs="?")
     parser.add_argument("--web", action="store_true", help="Open the form through a local Python server")
+    parser.add_argument("--init-admin", action="store_true", help="Create the first local admin account")
     parser.add_argument(
         "--automate", action="store_true",
         help="finish activities, submit the quiz, and request a certificate",
@@ -514,6 +782,20 @@ def main() -> int:
         help="confirm the write operations without an interactive prompt",
     )
     args = parser.parse_args()
+    if args.init_admin:
+        if args.course_id is not None or args.web:
+            parser.error("--init-admin cannot be combined with a course ID or --web")
+        username = input("Admin username: ").strip()
+        password = getpass.getpass("Admin password (10+ characters): ")
+        confirmation = getpass.getpass("Repeat admin password: ")
+        if password != confirmation:
+            parser.exit(1, "Passwords do not match.\n")
+        try:
+            create_account(username, password, "admin")
+        except ValueError as error:
+            parser.exit(1, f"Could not create admin: {error}\n")
+        print(f"Admin account created: {normalise_username(username)}")
+        return 0
     if args.web:
         if args.course_id is not None or args.automate:
             parser.error("--web cannot be combined with a course ID or --automate")

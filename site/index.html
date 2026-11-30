@@ -28,6 +28,10 @@
       box-shadow: 0 16px 44px #183d2910;
     }
 
+    #account-nav { display: flex; justify-content: flex-end; align-items: center; gap: 10px; margin-bottom: 18px; color: #496057; font-size: .875rem; }
+    #account-nav a, #logout { color: #176149; font-weight: 650; }
+    #logout { padding: 0; border: 0; background: transparent; font: inherit; cursor: pointer; }
+
     h1 {
       margin: 0;
       font-size: clamp(1.65rem, 5vw, 2rem);
@@ -155,6 +159,7 @@
 </head>
 <body>
   <main>
+    <nav id="account-nav"><span id="account"></span><a id="admin-link" href="/admin" hidden>Admin</a><button id="logout" type="button">Log out</button></nav>
     <h1>Certificate taker</h1>
     <p class="intro">Choose a course and enter your bearer token to check progress or complete the course.</p>
 
@@ -365,6 +370,8 @@
     const result = document.querySelector("#course-progress");
     const automationOutput = document.querySelector("#automation-output");
     const certificateLink = document.querySelector("#certificate-link");
+    const account = document.querySelector("#account");
+    const adminLink = document.querySelector("#admin-link");
 
     function canAutomate() {
       return Boolean(token.value.trim()) && /^\d+$/.test(courseSelect.value) &&
@@ -567,6 +574,14 @@
     });
 
     syncAutomationButton();
+    fetch("/api/auth/me", { credentials: "same-origin" }).then(response => response.json()).then(data => {
+      account.textContent = `Signed in as ${data.username}`;
+      if (data.role === "admin") adminLink.hidden = false;
+    });
+    document.querySelector("#logout").addEventListener("click", async () => {
+      await fetch("/api/auth/logout", { method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" }, body: "{}" });
+      location.href = "/login";
+    });
   </script>
 </body>
 </html>

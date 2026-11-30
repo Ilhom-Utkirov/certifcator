@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Certificate taker — sign in</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { display: grid; min-height: 100vh; margin: 0; padding: 24px; place-items: center;
+      background: #f0f4f1; color: #172823; font: 16px/1.5 system-ui, sans-serif; }
+    main { width: min(100%, 400px); padding: 36px; border: 1px solid #d8e2db;
+      border-radius: 24px; background: #fff; box-shadow: 0 16px 44px #183d2910; }
+    h1 { margin: 0; letter-spacing: -.04em; }
+    p { color: #496057; }
+    label { display: block; margin-top: 18px; font-weight: 600; }
+    input { width: 100%; min-height: 46px; margin-top: 6px; padding: 10px 12px;
+      border: 1px solid #aabeb2; border-radius: 8px; font: inherit; }
+    button { width: 100%; min-height: 46px; margin-top: 22px; border: 0; border-radius: 9px;
+      background: #176149; color: #fff; font: inherit; font-weight: 650; cursor: pointer; }
+    button:disabled { opacity: .7; cursor: wait; }
+    #status { color: #9e342e; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Certificate taker</h1>
+    <p>Sign in to use the course automation or administer local accounts and jobs.</p>
+    <form id="login-form">
+      <label for="username">Username</label>
+      <input id="username" autocomplete="username" required>
+      <label for="password">Password</label>
+      <input id="password" type="password" autocomplete="current-password" required>
+      <button id="login" type="submit">Sign in</button>
+      <p id="status" role="alert"></p>
+    </form>
+  </main>
+  <script>
+    const form = document.querySelector("#login-form");
+    const button = document.querySelector("#login");
+    const status = document.querySelector("#status");
+    form.addEventListener("submit", async event => {
+      event.preventDefault();
+      button.disabled = true;
+      status.textContent = "";
+      try {
+        const response = await fetch("/api/auth/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            username: document.querySelector("#username").value,
+            password: document.querySelector("#password").value,
+          }),
+          credentials: "same-origin",
+        });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || "Sign in failed.");
+        location.href = data.role === "admin" ? "/admin" : "/";
+      } catch (error) {
+        status.textContent = error.message;
+        button.disabled = false;
+      }
+    });
+  </script>
+</body>
+</html>

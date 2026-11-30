@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Certificate taker — admin</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; padding: 24px; background: #f0f4f1; color: #172823; font: 16px/1.5 system-ui, sans-serif; }
+    main { width: min(100%, 900px); margin: 0 auto; }
+    header, section { padding: 24px; margin-bottom: 18px; border: 1px solid #d8e2db; border-radius: 18px; background: #fff; }
+    header { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+    h1, h2 { margin-top: 0; }
+    form { display: grid; grid-template-columns: 1fr 1fr auto; gap: 10px; align-items: end; }
+    label { font-weight: 600; }
+    input, button { min-height: 42px; padding: 8px 10px; border-radius: 8px; border: 1px solid #aabeb2; font: inherit; }
+    button { background: #176149; color: #fff; border: 0; font-weight: 650; cursor: pointer; }
+    button.secondary { background: #f7faf8; border: 1px solid #aabeb2; color: #245545; }
+    table { width: 100%; border-collapse: collapse; }
+    th, td { padding: 9px 6px; border-bottom: 1px solid #d8e2db; text-align: left; vertical-align: top; }
+    pre { max-height: 180px; overflow: auto; white-space: pre-wrap; }
+    #status { color: #496057; }
+    @media (max-width: 650px) { form { grid-template-columns: 1fr; } header { align-items: flex-start; flex-direction: column; } }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <div><h1>Admin page</h1><div id="account"></div></div>
+      <div><button id="refresh" class="secondary">Refresh jobs</button> <button id="logout" class="secondary">Log out</button></div>
+    </header>
+    <section>
+      <h2>Create user account</h2>
+      <form id="user-form">
+        <label>Username<input id="new-username" required minlength="3" pattern="[A-Za-z0-9_.-]+"></label>
+        <label>Password<input id="new-password" type="password" required minlength="10"></label>
+        <button type="submit">Create user</button>
+      </form>
+      <p id="status" role="status"></p>
+    </section>
+    <section>
+      <h2>Automation queue</h2>
+      <p id="queue-count"></p>
+      <table><thead><tr><th>Status</th><th>User</th><th>Course</th><th>Created</th><th>Output</th></tr></thead>
+        <tbody id="jobs"></tbody></table>
+    </section>
+  </main>
+  <script>
+    const jobs = document.querySelector("#jobs");
+    const queueCount = document.querySelector("#queue-count");
+    const status = document.querySelector("#status");
+    function cell(text) { const node = document.createElement("td"); node.textContent = text ?? ""; return node; }
+    async function refreshJobs() {
+      const response = await fetch("/api/admin/jobs", { cache: "no-store", credentials: "same-origin" });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || "Could not load jobs.");
+      queueCount.textContent = `Queued jobs: ${data.queued}`;
+      jobs.replaceChildren();
+      for (const job of data.jobs) {
+        const row = document.createElement("tr");
+        row.append(cell(job.status), cell(job.owner), cell(job.courseId), cell(new Date(job.createdAt * 1000).toLocaleString()), cell((job.output || job.error || "").slice(-240)));
+        jobs.append(row);
+      }
+    }
+    document.querySelector("#user-form").addEventListener("submit", async event => {
+      event.preventDefault(); status.textContent = "";
+      try {
+        const response = await fetch("/api/admin/users", { method: "POST", headers: { "Content-Type": "application/json" }, credentials: "same-origin",
+          body: JSON.stringify({ username: document.querySelector("#new-username").value, password: document.querySelector("#new-password").value }) });
+        const data = await response.json(); if (!response.ok) throw new Error(data.error || "Could not create user.");
+        status.textContent = data.message; event.target.reset();
+      } catch (error) { status.textContent = error.message; }
+    });
+    document.querySelector("#refresh").addEventListener("click", () => refreshJobs().catch(error => status.textContent = error.message));
+    document.querySelector("#logout").addEventListener("click", async () => { await fetch("/api/auth/logout", { method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" }, body: "{}" }); location.href = "/login"; });
+    fetch("/api/auth/me", { credentials: "same-origin" }).then(response => response.json()).then(data => { document.querySelector("#account").textContent = `Signed in as ${data.username}`; });
+    refreshJobs().catch(error => status.textContent = error.message);
+    setInterval(() => refreshJobs().catch(() => {}), 5000);
+  </script>
+</body>
+</html>

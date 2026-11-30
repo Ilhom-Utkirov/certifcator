@@ -1,0 +1,6 @@
+certificate_taker_auth.sqlite3
+token.txt
+*.token
+*.pdf
+__pycache__/
+.DS_Store
