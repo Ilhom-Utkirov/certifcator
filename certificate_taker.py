@@ -14,6 +14,7 @@ Local browser setup:
 import argparse
 import base64
 import contextlib
+from datetime import datetime, timezone
 import getpass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hashlib
@@ -37,8 +38,11 @@ import urllib.request
 LMS_API_URL = "https://edu.bsa.uz/api/LMS"
 COURSE_PROGRESS_PATH = "/CourseProgress/UserCourseProgress"
 COURSE_TREE_PATH = "/Mobile/GetCourseContentTree"
-WEB_PORT = 8765
-WEB_HOST = f"127.0.0.1:{WEB_PORT}"
+DEFAULT_WEB_PORT = 8765
+DEFAULT_WEB_BIND_HOST = "127.0.0.1"
+WEB_BIND_HOST = DEFAULT_WEB_BIND_HOST
+WEB_PORT = DEFAULT_WEB_PORT
+WEB_HOST = f"{WEB_BIND_HOST}:{WEB_PORT}"
 WEB_ORIGIN = f"http://{WEB_HOST}"
 AUTOMATION_JOBS = {}
 AUTOMATION_JOBS_LOCK = threading.Lock()
@@ -60,11 +64,120 @@ def auth_db():
             username TEXT PRIMARY KEY,
             password_hash TEXT NOT NULL,
             role TEXT NOT NULL CHECK (role IN ('user', 'admin')),
-            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            last_login_at TEXT,
+            password_changed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
         )
     """)
+    user_columns = {row[1] for row in connection.execute("PRAGMA table_info(users)")}
+    if "enabled" not in user_columns:
+        connection.execute("ALTER TABLE users ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1")
+    if "last_login_at" not in user_columns:
+        connection.execute("ALTER TABLE users ADD COLUMN last_login_at TEXT")
+    if "password_changed_at" not in user_columns:
+        connection.execute("ALTER TABLE users ADD COLUMN password_changed_at TEXT")
+        connection.execute(
+            "UPDATE users SET password_changed_at = COALESCE(password_changed_at, CURRENT_TIMESTAMP)"
+        )
+    connection.execute("""
+        CREATE TABLE IF NOT EXISTS shared_courses (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            course_id TEXT NOT NULL,
+            name TEXT NOT NULL,
+            url TEXT NOT NULL DEFAULT '',
+            created_by TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            use_count INTEGER NOT NULL DEFAULT 0,
+            last_used_at TEXT,
+            UNIQUE(course_id, url)
+        )
+    """)
+    connection.execute("""
+        CREATE TABLE IF NOT EXISTS course_activity (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            username TEXT NOT NULL,
+            course_id TEXT NOT NULL,
+            course_name TEXT NOT NULL DEFAULT '',
+            course_url TEXT NOT NULL DEFAULT '',
+            action TEXT NOT NULL,
+            job_id TEXT,
+            details TEXT NOT NULL DEFAULT '{}',
+            created_at TEXT NOT NULL
+        )
+    """)
+    connection.execute("""
+        CREATE TABLE IF NOT EXISTS automation_jobs (
+            job_id TEXT PRIMARY KEY,
+            status TEXT NOT NULL,
+            owner TEXT NOT NULL,
+            course_id TEXT NOT NULL,
+            course_name TEXT NOT NULL DEFAULT '',
+            course_url TEXT NOT NULL DEFAULT '',
+            token_present INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL,
+            started_at TEXT,
+            finished_at TEXT,
+            output TEXT NOT NULL DEFAULT '',
+            error TEXT,
+            certificate_path TEXT
+        )
+    """)
+    connection.execute("""
+        CREATE TABLE IF NOT EXISTS audit_log (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            actor TEXT NOT NULL,
+            action TEXT NOT NULL,
+            target TEXT NOT NULL DEFAULT '',
+            details TEXT NOT NULL DEFAULT '{}',
+            created_at TEXT NOT NULL
+        )
+    """)
+    connection.execute("CREATE INDEX IF NOT EXISTS idx_jobs_status_created ON automation_jobs(status, created_at)")
+    connection.execute("CREATE INDEX IF NOT EXISTS idx_activity_created ON course_activity(created_at)")
+    connection.execute("CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_log(created_at)")
     connection.commit()
     return connection
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def json_text(value) -> str:
+    try:
+        return json.dumps(value if value is not None else {}, ensure_ascii=False)
+    except (TypeError, ValueError):
+        return "{}"
+
+
+def record_audit(actor: str, action: str, target: str = "", details=None):
+    connection = auth_db()
+    try:
+        connection.execute(
+            "INSERT INTO audit_log (actor, action, target, details, created_at) VALUES (?, ?, ?, ?, ?)",
+            (actor, action, target, json_text(details), utc_now()),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def record_course_event(username: str, course_id, action: str, *, course_name: str = "",
+                        course_url: str = "", job_id: str | None = None, details=None):
+    connection = auth_db()
+    try:
+        connection.execute(
+            """INSERT INTO course_activity
+               (username, course_id, course_name, course_url, action, job_id, details, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (username, str(course_id), course_name[:200], course_url[:2000], action, job_id,
+             json_text(details), utc_now()),
+        )
+        connection.commit()
+    finally:
+        connection.close()
 
 
 def normalise_username(username: str) -> str:
@@ -108,14 +221,71 @@ def create_account(username: str, password: str, role: str = "user"):
     connection = auth_db()
     try:
         connection.execute(
-            "INSERT INTO users (username, password_hash, role) VALUES (?, ?, ?)",
-            (username, password_hash(password), role),
+            """INSERT INTO users
+               (username, password_hash, role, enabled, password_changed_at)
+               VALUES (?, ?, ?, 1, ?)""",
+            (username, password_hash(password), role, utc_now()),
         )
         connection.commit()
     except sqlite3.IntegrityError as error:
         raise ValueError(f"Username already exists: {username}") from error
     finally:
         connection.close()
+
+
+def list_users() -> list[dict]:
+    connection = auth_db()
+    try:
+        rows = connection.execute(
+            """SELECT username, role, enabled, created_at, last_login_at, password_changed_at
+               FROM users ORDER BY username"""
+        ).fetchall()
+        return [dict(row) for row in rows]
+    finally:
+        connection.close()
+
+
+def reset_user_password(username: str, password: str, actor: str):
+    username = normalise_username(username)
+    encoded = password_hash(password)
+    connection = auth_db()
+    try:
+        cursor = connection.execute(
+            "UPDATE users SET password_hash = ?, password_changed_at = ? WHERE username = ?",
+            (encoded, utc_now(), username),
+        )
+        if cursor.rowcount != 1:
+            raise ValueError(f"User not found: {username}")
+        connection.commit()
+    finally:
+        connection.close()
+    revoke_user_sessions(username)
+    record_audit(actor, "user_password_reset", username)
+
+
+def set_user_enabled(username: str, enabled: bool, actor: str):
+    username = normalise_username(username)
+    connection = auth_db()
+    try:
+        cursor = connection.execute(
+            "UPDATE users SET enabled = ? WHERE username = ?",
+            (1 if enabled else 0, username),
+        )
+        if cursor.rowcount != 1:
+            raise ValueError(f"User not found: {username}")
+        connection.commit()
+    finally:
+        connection.close()
+    if not enabled:
+        revoke_user_sessions(username)
+    record_audit(actor, "user_enabled" if enabled else "user_disabled", username)
+
+
+def revoke_user_sessions(username: str):
+    with SESSIONS_LOCK:
+        for token, account in list(SESSIONS.items()):
+            if account.get("username") == username:
+                SESSIONS.pop(token, None)
 
 
 def authenticate(username: str, password: str):
@@ -126,12 +296,22 @@ def authenticate(username: str, password: str):
     connection = auth_db()
     try:
         row = connection.execute(
-            "SELECT username, password_hash, role FROM users WHERE username = ?",
+            "SELECT username, password_hash, role, enabled FROM users WHERE username = ?",
             (username,),
         ).fetchone()
     finally:
         connection.close()
-    if row and password_matches(password, row["password_hash"]):
+    if row and row["enabled"] and password_matches(password, row["password_hash"]):
+        connection = auth_db()
+        try:
+            connection.execute(
+                "UPDATE users SET last_login_at = ? WHERE username = ?",
+                (utc_now(), row["username"]),
+            )
+            connection.commit()
+        finally:
+            connection.close()
+        record_audit(row["username"], "login", row["username"])
         return {"username": row["username"], "role": row["role"]}
     return None
 
@@ -171,6 +351,182 @@ def account_count() -> int:
     connection = auth_db()
     try:
         return connection.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+    finally:
+        connection.close()
+
+
+def save_shared_course(username: str, course_id, name: str, url: str) -> dict:
+    course_id = str(course_id).strip()
+    name = str(name).strip() or f"Course {course_id}"
+    url = str(url).strip()
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", course_id):
+        raise ValueError("Course ID must use letters, numbers, hyphens, or underscores.")
+    if len(name) > 200 or len(url) > 2000:
+        raise ValueError("Course name or link is too long.")
+    now = utc_now()
+    connection = auth_db()
+    try:
+        row = connection.execute(
+            "SELECT id, use_count FROM shared_courses WHERE course_id = ? AND url = ?",
+            (course_id, url),
+        ).fetchone()
+        if row:
+            connection.execute(
+                """UPDATE shared_courses
+                   SET name = ?, updated_at = ?, use_count = use_count + 1, last_used_at = ?
+                   WHERE id = ?""",
+                (name, now, now, row["id"]),
+            )
+            course_key = row["id"]
+        else:
+            cursor = connection.execute(
+                """INSERT INTO shared_courses
+                   (course_id, name, url, created_by, created_at, updated_at, use_count, last_used_at)
+                   VALUES (?, ?, ?, ?, ?, ?, 1, ?)""",
+                (course_id, name, url, username, now, now, now),
+            )
+            course_key = cursor.lastrowid
+        connection.commit()
+        saved = connection.execute(
+            """SELECT id, course_id, name, url, created_by, created_at, updated_at,
+                      use_count, last_used_at
+               FROM shared_courses WHERE id = ?""",
+            (course_key,),
+        ).fetchone()
+    finally:
+        connection.close()
+    record_course_event(username, course_id, "shared_link_saved", course_name=name, course_url=url)
+    return dict(saved)
+
+
+def shared_courses() -> list[dict]:
+    connection = auth_db()
+    try:
+        rows = connection.execute(
+            """SELECT id, course_id, name, url, created_by, created_at, updated_at,
+                      use_count, last_used_at
+               FROM shared_courses ORDER BY updated_at DESC, id DESC"""
+        ).fetchall()
+        return [dict(row) for row in rows]
+    finally:
+        connection.close()
+
+
+def mark_shared_course_used(username: str, course_id, name: str = "", url: str = ""):
+    course_id = str(course_id).strip()
+    url = str(url).strip()
+    now = utc_now()
+    connection = auth_db()
+    try:
+        if url:
+            row = connection.execute(
+                "SELECT id FROM shared_courses WHERE course_id = ? AND url = ?",
+                (course_id, url),
+            ).fetchone()
+        else:
+            row = connection.execute(
+                "SELECT id FROM shared_courses WHERE course_id = ? ORDER BY updated_at DESC, id DESC LIMIT 1",
+                (course_id,),
+            ).fetchone()
+        if row:
+            connection.execute(
+                "UPDATE shared_courses SET use_count = use_count + 1, last_used_at = ? WHERE id = ?",
+                (now, row["id"]),
+            )
+            connection.commit()
+    finally:
+        connection.close()
+    record_course_event(username, course_id, "shared_course_used", course_name=name, course_url=url)
+
+
+def activity_log(limit: int = 200) -> list[dict]:
+    connection = auth_db()
+    try:
+        rows = connection.execute(
+            """SELECT id, username, course_id, course_name, course_url, action,
+                      job_id, details, created_at
+               FROM course_activity ORDER BY id DESC LIMIT ?""",
+            (max(1, min(limit, 500)),),
+        ).fetchall()
+        return [dict(row) for row in rows]
+    finally:
+        connection.close()
+
+
+def admin_audit_log(limit: int = 100) -> list[dict]:
+    connection = auth_db()
+    try:
+        rows = connection.execute(
+            """SELECT id, actor, action, target, details, created_at
+               FROM audit_log ORDER BY id DESC LIMIT ?""",
+            (max(1, min(limit, 500)),),
+        ).fetchall()
+        return [dict(row) for row in rows]
+    finally:
+        connection.close()
+
+
+def persist_job(job_id: str, *, status: str | None = None, started_at: str | None = None,
+                finished_at: str | None = None, output: str | None = None,
+                error: str | None = None, certificate_path: str | None = None):
+    updates = {
+        "status": status,
+        "started_at": started_at,
+        "finished_at": finished_at,
+        "output": output,
+        "error": error,
+        "certificate_path": certificate_path,
+    }
+    updates = {key: value for key, value in updates.items() if value is not None}
+    if not updates:
+        return
+    connection = auth_db()
+    try:
+        assignments = ", ".join(f"{key} = ?" for key in updates)
+        connection.execute(
+            f"UPDATE automation_jobs SET {assignments} WHERE job_id = ?",
+            (*updates.values(), job_id),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def admin_jobs() -> list[dict]:
+    connection = auth_db()
+    try:
+        rows = connection.execute(
+            """SELECT job_id, status, owner, course_id, course_name, course_url,
+                      token_present, created_at, started_at, finished_at,
+                      output, error, certificate_path
+               FROM automation_jobs ORDER BY created_at ASC, job_id ASC"""
+        ).fetchall()
+        jobs = [dict(row) for row in rows]
+    finally:
+        connection.close()
+    position = 0
+    for job in jobs:
+        job["queuePosition"] = 0
+        if job["status"] == "queued":
+            position += 1
+            job["queuePosition"] = position
+        job["jobId"] = job.pop("job_id")
+        job["token_present"] = bool(job["token_present"])
+    return jobs
+
+
+def recover_interrupted_jobs():
+    now = utc_now()
+    connection = auth_db()
+    try:
+        connection.execute(
+            """UPDATE automation_jobs
+               SET status = 'interrupted', finished_at = ?,
+                   error = 'The service restarted before this job finished.'
+               WHERE status IN ('queued', 'running')""",
+            (now,),
+        )
+        connection.commit()
     finally:
         connection.close()
 
@@ -463,8 +819,17 @@ def automation_worker():
     while True:
         job_id, course_id, token = AUTOMATION_QUEUE.get()
         output = io.StringIO()
+        started_at = utc_now()
         with AUTOMATION_JOBS_LOCK:
             AUTOMATION_JOBS[job_id]["status"] = "running"
+            AUTOMATION_JOBS[job_id]["startedAt"] = started_at
+        persist_job(job_id, status="running", started_at=started_at)
+        current_job = AUTOMATION_JOBS.get(job_id, {})
+        record_course_event(
+            current_job.get("owner", "local"), course_id, "automation_started",
+            course_name=current_job.get("courseName", ""),
+            course_url=current_job.get("courseUrl", ""), job_id=job_id,
+        )
         try:
             with contextlib.redirect_stdout(output):
                 automate_course(course_id, token, Path(__file__).resolve().parent)
@@ -475,11 +840,32 @@ def automation_worker():
             certificate_path = Path(__file__).resolve().parent / f"sertifikat_{course_id}.pdf"
             if certificate_path.is_file():
                 state["certificateUrl"] = f"/api/certificate?courseId={course_id}"
+                state["certificatePath"] = str(certificate_path)
         with AUTOMATION_JOBS_LOCK:
             old_state = AUTOMATION_JOBS.get(job_id, {})
-            state.update({key: old_state[key] for key in ("owner", "courseId", "createdAt")
+            state.update({key: old_state[key] for key in
+                          ("owner", "courseId", "courseName", "courseUrl", "createdAt", "startedAt")
                           if key in old_state})
             AUTOMATION_JOBS[job_id] = state
+        finished_at = utc_now()
+        persist_job(
+            job_id,
+            status=state["status"],
+            finished_at=finished_at,
+            output=state.get("output", ""),
+            error=state.get("error"),
+            certificate_path=state.get("certificatePath"),
+        )
+        record_course_event(
+            state.get("owner", "local"), course_id,
+            "automation_completed" if state["status"] == "completed" else "automation_failed",
+            course_name=state.get("courseName", ""), course_url=state.get("courseUrl", ""),
+            job_id=job_id, details={"error": state.get("error")} if state.get("error") else None,
+        )
+        record_audit(
+            state.get("owner", "local"), f"automation_{state['status']}", job_id,
+            {"courseId": course_id},
+        )
         AUTOMATION_QUEUE.task_done()
 
 
@@ -493,7 +879,8 @@ def start_queue_workers():
         QUEUE_WORKERS_STARTED = True
 
 
-def start_automation_job(course_id: int, token: str, owner: str = "local") -> str:
+def start_automation_job(course_id: int, token: str, owner: str = "local",
+                         course_name: str = "", course_url: str = "") -> str:
     """Queue browser automation and return its local job ID."""
     job_id = secrets.token_urlsafe(18)
     with AUTOMATION_JOBS_LOCK:
@@ -502,8 +889,27 @@ def start_automation_job(course_id: int, token: str, owner: str = "local") -> st
             "output": "",
             "owner": owner,
             "courseId": course_id,
+            "courseName": course_name,
+            "courseUrl": course_url,
             "createdAt": int(time.time()),
         }
+    created_at = utc_now()
+    connection = auth_db()
+    try:
+        connection.execute(
+            """INSERT INTO automation_jobs
+               (job_id, status, owner, course_id, course_name, course_url, token_present, created_at)
+               VALUES (?, 'queued', ?, ?, ?, ?, 1, ?)""",
+            (job_id, owner, str(course_id), course_name[:200], course_url[:2000], created_at),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+    record_course_event(
+        owner, course_id, "automation_queued", course_name=course_name,
+        course_url=course_url, job_id=job_id,
+    )
+    record_audit(owner, "automation_queued", job_id, {"courseId": course_id})
     start_queue_workers()
     AUTOMATION_QUEUE.put((job_id, course_id, token))
     return job_id
@@ -544,6 +950,12 @@ def lms_connection_error(error: urllib.error.URLError | TimeoutError) -> str:
 class CourseProgressHandler(BaseHTTPRequestHandler):
     timeout = 8
 
+    def request_host_allowed(self) -> bool:
+        host = self.headers.get("Host", "")
+        if WEB_BIND_HOST in {"0.0.0.0", "::"}:
+            return host.endswith(f":{WEB_PORT}")
+        return host == WEB_HOST
+
     def reply(self, status: int, body: bytes, content_type: str, extra_headers=None):
         self.send_response(status)
         self.send_header("Content-Type", content_type)
@@ -576,7 +988,7 @@ class CourseProgressHandler(BaseHTTPRequestHandler):
         return account
 
     def do_GET(self):
-        if self.headers.get("Host") != WEB_HOST:
+        if not self.request_host_allowed():
             self.reply_json(404, {"error": "Page not found."})
             return
         parsed = urllib.parse.urlsplit(self.path)
@@ -605,10 +1017,36 @@ class CourseProgressHandler(BaseHTTPRequestHandler):
         if parsed.path == "/api/admin/jobs":
             if not self.require_account("admin"):
                 return
-            with AUTOMATION_JOBS_LOCK:
-                jobs = [dict(job, jobId=job_id) for job_id, job in AUTOMATION_JOBS.items()]
-            jobs.sort(key=lambda job: job.get("createdAt", 0), reverse=True)
-            self.reply_json(200, {"queued": AUTOMATION_QUEUE.qsize(), "jobs": jobs})
+            jobs = admin_jobs()
+            self.reply_json(200, {
+                "queued": sum(job["status"] == "queued" for job in jobs),
+                "running": sum(job["status"] == "running" for job in jobs),
+                "workerCount": 1,
+                "jobs": list(reversed(jobs)),
+            })
+            return
+        if parsed.path == "/api/admin/users":
+            if not self.require_account("admin"):
+                return
+            self.reply_json(200, {"users": list_users()})
+            return
+        if parsed.path == "/api/admin/courses":
+            if not self.require_account("admin"):
+                return
+            self.reply_json(200, {"courses": shared_courses()})
+            return
+        if parsed.path == "/api/admin/activity":
+            if not self.require_account("admin"):
+                return
+            self.reply_json(200, {
+                "courseActivity": activity_log(),
+                "adminActivity": admin_audit_log(),
+            })
+            return
+        if parsed.path == "/api/courses":
+            if not self.require_account():
+                return
+            self.reply_json(200, {"courses": shared_courses()})
             return
         if parsed.path == "/":
             if not self.account():
@@ -653,18 +1091,25 @@ class CourseProgressHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         if self.path not in {
             "/api/auth/login", "/api/auth/logout", "/api/admin/users",
+            "/api/admin/users/reset-password", "/api/admin/users/set-status", "/api/courses",
+            "/api/courses/use",
             "/api/course-progress", "/api/automate-course",
         }:
             self.reply_json(404, {"error": "Page not found."})
             return
-        if self.headers.get("Host") != WEB_HOST or self.headers.get("Origin") != WEB_ORIGIN:
+        request_host = self.headers.get("Host", "")
+        request_origin = self.headers.get("Origin", "")
+        if not self.request_host_allowed() or request_origin != f"http://{request_host}":
             self.reply_json(403, {"error": "Open the HTML from the local Python server."})
             return
 
         if self.path == "/api/auth/logout":
+            account = self.account()
             token = cookie_session(self.headers)
             with SESSIONS_LOCK:
                 SESSIONS.pop(token, None)
+            if account:
+                record_audit(account["username"], "logout", account["username"])
             self.reply_json(200, {"message": "Logged out."}, [
                 ("Set-Cookie", "session=; Max-Age=0; HttpOnly; SameSite=Strict; Path=/"),
             ])
@@ -693,14 +1138,75 @@ class CourseProgressHandler(BaseHTTPRequestHandler):
             return
 
         if self.path == "/api/admin/users":
-            if not self.require_account("admin"):
+            admin = self.require_account("admin")
+            if not admin:
                 return
             try:
                 create_account(request_data.get("username", ""), request_data.get("password", ""), "user")
             except ValueError as error:
                 self.reply_json(400, {"error": str(error)})
                 return
+            record_audit(admin["username"], "user_created", request_data.get("username", ""))
             self.reply_json(201, {"message": "User account created."})
+            return
+
+        if self.path == "/api/admin/users/reset-password":
+            admin = self.require_account("admin")
+            if not admin:
+                return
+            try:
+                reset_user_password(
+                    request_data.get("username", ""), request_data.get("password", ""),
+                    admin["username"],
+                )
+            except ValueError as error:
+                self.reply_json(400, {"error": str(error)})
+                return
+            self.reply_json(200, {"message": "Password reset. The password is never displayed or stored in plain text."})
+            return
+
+        if self.path == "/api/admin/users/set-status":
+            admin = self.require_account("admin")
+            if not admin:
+                return
+            try:
+                username = request_data.get("username", "")
+                enabled = request_data["enabled"]
+                if not isinstance(enabled, bool):
+                    raise ValueError("enabled must be true or false")
+                if username.strip().lower() == admin["username"] and not enabled:
+                    raise ValueError("You cannot disable your own admin account.")
+                set_user_enabled(username, enabled, admin["username"])
+            except (ValueError, KeyError) as error:
+                self.reply_json(400, {"error": str(error)})
+                return
+            self.reply_json(200, {"message": "User status updated."})
+            return
+
+        if self.path == "/api/courses":
+            account = self.require_account()
+            if not account:
+                return
+            try:
+                saved = save_shared_course(
+                    account["username"], request_data.get("courseId", ""),
+                    request_data.get("name", ""), request_data.get("url", ""),
+                )
+            except ValueError as error:
+                self.reply_json(400, {"error": str(error)})
+                return
+            self.reply_json(201, saved)
+            return
+
+        if self.path == "/api/courses/use":
+            account = self.require_account()
+            if not account:
+                return
+            mark_shared_course_used(
+                account["username"], request_data.get("courseId", ""),
+                str(request_data.get("name") or ""), str(request_data.get("url") or ""),
+            )
+            self.reply_json(200, {"message": "Course use recorded."})
             return
 
         bearer = re.fullmatch(r"Bearer ([A-Za-z0-9._~+/-]+=*)", self.headers.get("Authorization", ""))
@@ -722,7 +1228,15 @@ class CourseProgressHandler(BaseHTTPRequestHandler):
             return
 
         if self.path == "/api/automate-course":
-            job_id = start_automation_job(course_id, bearer[1], account["username"])
+            course_name = str(request_data.get("courseName") or f"Course {course_id}")
+            course_url = str(request_data.get("courseUrl") or "")
+            record_course_event(
+                account["username"], course_id, "automation_requested",
+                course_name=course_name, course_url=course_url,
+            )
+            job_id = start_automation_job(
+                course_id, bearer[1], account["username"], course_name, course_url,
+            )
             self.reply_json(202, {
                 "message": "Course automation started.",
                 "jobId": job_id,
@@ -730,6 +1244,12 @@ class CourseProgressHandler(BaseHTTPRequestHandler):
             return
 
         try:
+            course_name = str(request_data.get("courseName") or f"Course {course_id}")
+            course_url = str(request_data.get("courseUrl") or "")
+            record_course_event(
+                account["username"], course_id, "progress_requested",
+                course_name=course_name, course_url=course_url,
+            )
             status, payload = fetch_course_progress(course_id, bearer[1])
         except (urllib.error.URLError, TimeoutError) as error:
             self.reply_json(502, {"error": lms_connection_error(error)})
@@ -744,6 +1264,10 @@ class CourseProgressHandler(BaseHTTPRequestHandler):
         except ValueError:
             self.reply_json(502, {"error": "The LMS did not return course progress as JSON."})
             return
+        record_course_event(
+            account["username"], course_id, "progress_loaded",
+            course_name=course_name, course_url=course_url,
+        )
         self.reply_json(200, progress)
 
     def log_message(self, format, *args):
@@ -752,7 +1276,8 @@ class CourseProgressHandler(BaseHTTPRequestHandler):
 
 def serve() -> int:
     auth_db()
-    with ThreadingHTTPServer(("127.0.0.1", WEB_PORT), CourseProgressHandler) as server:
+    recover_interrupted_jobs()
+    with ThreadingHTTPServer((WEB_BIND_HOST, WEB_PORT), CourseProgressHandler) as server:
         print(f"Open {WEB_ORIGIN} in your browser.", flush=True)
         if account_count() == 0:
             print("No accounts exist. Stop the server and run --init-admin first.", flush=True)
@@ -769,6 +1294,14 @@ def main() -> int:
     )
     parser.add_argument("course_id", type=int, nargs="?")
     parser.add_argument("--web", action="store_true", help="Open the form through a local Python server")
+    parser.add_argument(
+        "--port", type=int, default=DEFAULT_WEB_PORT,
+        help=f"Local web-server port (default: {DEFAULT_WEB_PORT})",
+    )
+    parser.add_argument(
+        "--host", default=DEFAULT_WEB_BIND_HOST,
+        help=f"Web-server bind host (default: {DEFAULT_WEB_BIND_HOST})",
+    )
     parser.add_argument("--init-admin", action="store_true", help="Create the first local admin account")
     parser.add_argument(
         "--automate", action="store_true",
@@ -782,6 +1315,8 @@ def main() -> int:
         help="confirm the write operations without an interactive prompt",
     )
     args = parser.parse_args()
+    if not 1 <= args.port <= 65535:
+        parser.error("--port must be between 1 and 65535")
     if args.init_admin:
         if args.course_id is not None or args.web:
             parser.error("--init-admin cannot be combined with a course ID or --web")
@@ -799,6 +1334,11 @@ def main() -> int:
     if args.web:
         if args.course_id is not None or args.automate:
             parser.error("--web cannot be combined with a course ID or --automate")
+        global WEB_BIND_HOST, WEB_PORT, WEB_HOST, WEB_ORIGIN
+        WEB_BIND_HOST = args.host
+        WEB_PORT = args.port
+        WEB_HOST = f"{WEB_BIND_HOST}:{WEB_PORT}"
+        WEB_ORIGIN = f"http://{WEB_HOST}"
         return serve()
     if args.course_id is None:
         parser.error("supply a course_id or use --web")

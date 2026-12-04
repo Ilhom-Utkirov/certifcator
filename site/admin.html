@@ -6,76 +6,170 @@
   <title>Certificate taker — admin</title>
   <style>
     * { box-sizing: border-box; }
-    body { margin: 0; padding: 24px; background: #f0f4f1; color: #172823; font: 16px/1.5 system-ui, sans-serif; }
-    main { width: min(100%, 900px); margin: 0 auto; }
-    header, section { padding: 24px; margin-bottom: 18px; border: 1px solid #d8e2db; border-radius: 18px; background: #fff; }
+    body { margin: 0; padding: 24px; background: #f0f4f1; color: #172823; font: 15px/1.5 system-ui, sans-serif; }
+    main { width: min(100%, 1180px); margin: 0 auto; }
+    header, section { padding: 22px; margin-bottom: 18px; border: 1px solid #d8e2db; border-radius: 18px; background: #fff; }
     header { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
-    h1, h2 { margin-top: 0; }
+    h1, h2 { margin: 0 0 12px; } h1 { font-size: 1.8rem; } h2 { font-size: 1.15rem; }
+    header h1 { margin-bottom: 2px; }
+    .muted, #status { color: #496057; }
+    .toolbar { display: flex; gap: 8px; flex-wrap: wrap; }
     form { display: grid; grid-template-columns: 1fr 1fr auto; gap: 10px; align-items: end; }
-    label { font-weight: 600; }
-    input, button { min-height: 42px; padding: 8px 10px; border-radius: 8px; border: 1px solid #aabeb2; font: inherit; }
+    label { display: grid; gap: 5px; font-weight: 650; }
+    input, button { min-height: 40px; padding: 8px 10px; border-radius: 8px; border: 1px solid #aabeb2; font: inherit; }
     button { background: #176149; color: #fff; border: 0; font-weight: 650; cursor: pointer; }
-    button.secondary { background: #f7faf8; border: 1px solid #aabeb2; color: #245545; }
-    table { width: 100%; border-collapse: collapse; }
-    th, td { padding: 9px 6px; border-bottom: 1px solid #d8e2db; text-align: left; vertical-align: top; }
-    pre { max-height: 180px; overflow: auto; white-space: pre-wrap; }
-    #status { color: #496057; }
-    @media (max-width: 650px) { form { grid-template-columns: 1fr; } header { align-items: flex-start; flex-direction: column; } }
+    button.secondary, button.danger { background: #f7faf8; border: 1px solid #aabeb2; color: #245545; }
+    button.danger { color: #9e342e; }
+    .cards { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-bottom: 18px; }
+    .card { padding: 15px; border: 1px solid #d8e2db; border-radius: 12px; background: #f7faf8; }
+    .card strong { display: block; font-size: 1.55rem; }
+    .table-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; min-width: 720px; }
+    th, td { padding: 9px 7px; border-bottom: 1px solid #d8e2db; text-align: left; vertical-align: top; }
+    th { color: #496057; font-size: .84rem; text-transform: uppercase; letter-spacing: .04em; }
+    .pill { display: inline-block; padding: 2px 8px; border-radius: 999px; background: #e7f1eb; color: #176149; font-size: .82rem; }
+    .pill.running { background: #fff1d6; color: #8a5a00; } .pill.failed, .pill.interrupted { background: #fbe8e6; color: #9e342e; }
+    .actions { display: flex; gap: 6px; flex-wrap: wrap; }
+    .actions button { min-height: 32px; padding: 5px 8px; font-size: .85rem; }
+    pre { max-width: 360px; max-height: 130px; overflow: auto; white-space: pre-wrap; margin: 0; font: 12px/1.35 ui-monospace, monospace; }
+    a { color: #176149; }
+    @media (max-width: 760px) { body { padding: 12px; } form { grid-template-columns: 1fr; } header { align-items: flex-start; flex-direction: column; } .cards { grid-template-columns: repeat(2, 1fr); } }
   </style>
 </head>
 <body>
   <main>
     <header>
-      <div><h1>Admin page</h1><div id="account"></div></div>
-      <div><button id="refresh" class="secondary">Refresh jobs</button> <button id="logout" class="secondary">Log out</button></div>
+      <div><h1>Admin page</h1><div id="account" class="muted">Loading account…</div></div>
+      <div class="toolbar"><button id="refresh" class="secondary">Refresh</button><button id="logout" class="secondary">Log out</button></div>
     </header>
+    <div class="cards" aria-live="polite">
+      <div class="card"><span class="muted">Users</span><strong id="user-count">—</strong></div>
+      <div class="card"><span class="muted">Shared courses</span><strong id="course-count">—</strong></div>
+      <div class="card"><span class="muted">Running</span><strong id="running-count">—</strong></div>
+      <div class="card"><span class="muted">Waiting in queue</span><strong id="queued-count">—</strong></div>
+    </div>
     <section>
-      <h2>Create user account</h2>
+      <h2>User accounts</h2>
+      <p class="muted">Passwords are stored only as secure hashes and are never displayed. Use reset when a user needs a new password.</p>
       <form id="user-form">
         <label>Username<input id="new-username" required minlength="3" pattern="[A-Za-z0-9_.-]+"></label>
-        <label>Password<input id="new-password" type="password" required minlength="10"></label>
+        <label>Temporary password<input id="new-password" type="password" required minlength="10"></label>
         <button type="submit">Create user</button>
       </form>
-      <p id="status" role="status"></p>
+      <div class="table-wrap"><table><thead><tr><th>User</th><th>Role</th><th>Status</th><th>Created</th><th>Last login</th><th>Actions</th></tr></thead><tbody id="users"></tbody></table></div>
     </section>
     <section>
       <h2>Automation queue</h2>
-      <p id="queue-count"></p>
-      <table><thead><tr><th>Status</th><th>User</th><th>Course</th><th>Created</th><th>Output</th></tr></thead>
-        <tbody id="jobs"></tbody></table>
+      <p id="queue-summary" class="muted">Loading queue…</p>
+      <div class="table-wrap"><table><thead><tr><th>Order</th><th>Status</th><th>User</th><th>Course</th><th>Token</th><th>Created</th><th>Output / error</th></tr></thead><tbody id="jobs"></tbody></table></div>
     </section>
+    <section>
+      <h2>Shared course links</h2>
+      <p class="muted">Courses saved by users are shared here and remain available after browser storage is cleared.</p>
+      <div class="table-wrap"><table><thead><tr><th>Course</th><th>Link</th><th>Saved by</th><th>Uses</th><th>Last used</th></tr></thead><tbody id="courses"></tbody></table></div>
+    </section>
+    <section>
+      <h2>Course activity and admin audit</h2>
+      <div class="toolbar"><label>Show activity for <select id="activity-user"><option value="">All users</option></select></label></div>
+      <div class="table-wrap"><table><thead><tr><th>Time</th><th>User</th><th>Action</th><th>Course / target</th><th>Details</th></tr></thead><tbody id="activity"></tbody></table></div>
+    </section>
+    <p id="status" role="status"></p>
   </main>
   <script>
-    const jobs = document.querySelector("#jobs");
-    const queueCount = document.querySelector("#queue-count");
     const status = document.querySelector("#status");
-    function cell(text) { const node = document.createElement("td"); node.textContent = text ?? ""; return node; }
-    async function refreshJobs() {
-      const response = await fetch("/api/admin/jobs", { cache: "no-store", credentials: "same-origin" });
+    let activityRows = [];
+    const fmt = value => value ? new Date(value.includes("T") ? value : value.replace(" ", "T") + "Z").toLocaleString() : "—";
+    const textCell = value => { const cell = document.createElement("td"); cell.textContent = value ?? ""; return cell; };
+    const emptyRow = (tbody, columns, message) => { const row = document.createElement("tr"); const cell = textCell(message); cell.colSpan = columns; row.append(cell); tbody.replaceChildren(row); };
+    async function api(path, options = {}) {
+      const response = await fetch(path, { cache: "no-store", credentials: "same-origin", ...options });
       const data = await response.json();
-      if (!response.ok) throw new Error(data.error || "Could not load jobs.");
-      queueCount.textContent = `Queued jobs: ${data.queued}`;
-      jobs.replaceChildren();
-      for (const job of data.jobs) {
+      if (!response.ok) throw new Error(data.error || `Request failed (${response.status})`);
+      return data;
+    }
+    function statusPill(value) { const node = document.createElement("span"); node.className = `pill ${value || ""}`; node.textContent = value || "unknown"; return node; }
+    function safeLink(url, label) {
+      const cell = document.createElement("td");
+      if (/^https?:\/\//i.test(url)) { const link = document.createElement("a"); link.href = url; link.target = "_blank"; link.rel = "noreferrer"; link.textContent = label || url; cell.append(link); }
+      else cell.textContent = url || "—";
+      return cell;
+    }
+    function renderUsers(users) {
+      const tbody = document.querySelector("#users");
+      const filter = document.querySelector("#activity-user");
+      const selectedUser = filter.value;
+      filter.replaceChildren(new Option("All users", ""));
+      for (const user of users) filter.add(new Option(user.username, user.username));
+      filter.value = selectedUser;
+      if (!users.length) return emptyRow(tbody, 6, "No users yet.");
+      tbody.replaceChildren();
+      for (const user of users) {
         const row = document.createElement("tr");
-        row.append(cell(job.status), cell(job.owner), cell(job.courseId), cell(new Date(job.createdAt * 1000).toLocaleString()), cell((job.output || job.error || "").slice(-240)));
-        jobs.append(row);
+        const statusCell = document.createElement("td"); statusCell.append(statusPill(user.enabled ? "active" : "disabled"));
+        row.append(textCell(user.username), textCell(user.role), statusCell, textCell(fmt(user.created_at)), textCell(fmt(user.last_login_at)));
+        const actions = document.createElement("td"); actions.className = "actions";
+        const reset = document.createElement("button"); reset.className = "secondary"; reset.textContent = "Reset password";
+        reset.onclick = async () => { const password = prompt(`New password for ${user.username} (10+ characters):`); if (!password) return; try { await api("/api/admin/users/reset-password", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ username: user.username, password }) }); status.textContent = `Password reset for ${user.username}.`; await refresh(); } catch (error) { status.textContent = error.message; } };
+        const toggle = document.createElement("button"); toggle.className = user.enabled ? "danger" : "secondary"; toggle.textContent = user.enabled ? "Disable" : "Enable";
+        toggle.onclick = async () => { try { await api("/api/admin/users/set-status", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ username: user.username, enabled: !user.enabled }) }); await refresh(); } catch (error) { status.textContent = error.message; } };
+        actions.append(reset, toggle); row.append(actions); tbody.append(row);
       }
     }
-    document.querySelector("#user-form").addEventListener("submit", async event => {
-      event.preventDefault(); status.textContent = "";
+    function renderJobs(data) {
+      document.querySelector("#queued-count").textContent = data.queued;
+      document.querySelector("#running-count").textContent = data.running;
+      document.querySelector("#queue-summary").textContent = `One worker process. ${data.running} running, ${data.queued} waiting. Queue order is oldest first.`;
+      const tbody = document.querySelector("#jobs");
+      if (!data.jobs.length) return emptyRow(tbody, 7, "No automation jobs saved.");
+      tbody.replaceChildren();
+      for (const job of data.jobs) {
+        const order = job.status === "queued" ? `Next #${job.queuePosition}` : job.status === "running" ? "Running" : "—";
+        const course = job.courseName ? `${job.courseName} (${job.courseId})` : job.courseId;
+        const row = document.createElement("tr"); const statusCell = document.createElement("td"); statusCell.append(statusPill(job.status));
+        row.append(textCell(order), statusCell, textCell(job.owner), job.courseUrl ? safeLink(job.courseUrl, course) : textCell(course), textCell(job.token_present ? "Provided (not saved)" : "No"), textCell(fmt(job.created_at)));
+        const output = document.createElement("td"); const pre = document.createElement("pre"); pre.textContent = (job.error || job.output || "").slice(-1200); output.append(pre); row.append(output); tbody.append(row);
+      }
+    }
+    function renderCourses(courses) {
+      document.querySelector("#course-count").textContent = courses.length;
+      const tbody = document.querySelector("#courses");
+      if (!courses.length) return emptyRow(tbody, 5, "No shared courses saved.");
+      tbody.replaceChildren();
+      for (const course of courses) { const row = document.createElement("tr"); row.append(textCell(`${course.name} (${course.course_id})`), safeLink(course.url, course.url || "No link"), textCell(course.created_by), textCell(course.use_count), textCell(fmt(course.last_used_at))); tbody.append(row); }
+    }
+    function renderActivity(data) {
+      activityRows = [
+        ...(data.courseActivity || []).map(item => ({ time: item.created_at, user: item.username, action: item.action, target: item.course_name ? `${item.course_name} (${item.course_id})` : item.course_id, details: item.details })),
+        ...(data.adminActivity || []).map(item => ({ time: item.created_at, user: item.actor, action: item.action, target: item.target, details: item.details })),
+      ].sort((a, b) => String(b.time).localeCompare(String(a.time))).slice(0, 250);
+      drawActivity();
+    }
+    function drawActivity() {
+      const selectedUser = document.querySelector("#activity-user").value;
+      const rows = activityRows.filter(item => !selectedUser || item.user === selectedUser);
+      const tbody = document.querySelector("#activity");
+      if (!rows.length) return emptyRow(tbody, 5, "No activity recorded.");
+      tbody.replaceChildren();
+      for (const item of rows) { const row = document.createElement("tr"); row.append(textCell(fmt(item.time)), textCell(item.user), textCell(item.action), textCell(item.target), textCell(item.details)); tbody.append(row); }
+    }
+    async function refresh() {
       try {
-        const response = await fetch("/api/admin/users", { method: "POST", headers: { "Content-Type": "application/json" }, credentials: "same-origin",
-          body: JSON.stringify({ username: document.querySelector("#new-username").value, password: document.querySelector("#new-password").value }) });
-        const data = await response.json(); if (!response.ok) throw new Error(data.error || "Could not create user.");
-        status.textContent = data.message; event.target.reset();
+        const [users, jobs, courses, activity] = await Promise.all([api("/api/admin/users"), api("/api/admin/jobs"), api("/api/admin/courses"), api("/api/admin/activity")]);
+        document.querySelector("#user-count").textContent = users.users.length;
+        renderUsers(users.users); renderJobs(jobs); renderCourses(courses.courses); renderActivity(activity);
+        status.textContent = `Updated ${new Date().toLocaleTimeString()}.`;
       } catch (error) { status.textContent = error.message; }
+    }
+    document.querySelector("#user-form").addEventListener("submit", async event => {
+      event.preventDefault();
+      try { const data = await api("/api/admin/users", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ username: document.querySelector("#new-username").value, password: document.querySelector("#new-password").value }) }); status.textContent = data.message; event.target.reset(); await refresh(); }
+      catch (error) { status.textContent = error.message; }
     });
-    document.querySelector("#refresh").addEventListener("click", () => refreshJobs().catch(error => status.textContent = error.message));
+    document.querySelector("#refresh").addEventListener("click", refresh);
+    document.querySelector("#activity-user").addEventListener("change", drawActivity);
     document.querySelector("#logout").addEventListener("click", async () => { await fetch("/api/auth/logout", { method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" }, body: "{}" }); location.href = "/login"; });
-    fetch("/api/auth/me", { credentials: "same-origin" }).then(response => response.json()).then(data => { document.querySelector("#account").textContent = `Signed in as ${data.username}`; });
-    refreshJobs().catch(error => status.textContent = error.message);
-    setInterval(() => refreshJobs().catch(() => {}), 5000);
+    api("/api/auth/me").then(data => { document.querySelector("#account").textContent = `Signed in as ${data.username} (${data.role})`; }).catch(() => {});
+    refresh(); setInterval(refresh, 5000);
   </script>
 </body>
 </html>

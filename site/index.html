@@ -161,7 +161,7 @@
   <main>
     <nav id="account-nav"><span id="account"></span><a id="admin-link" href="/admin" hidden>Admin</a><button id="logout" type="button">Log out</button></nav>
     <h1>Certificate taker</h1>
-    <p class="intro">Choose a course and enter your bearer token to check progress or complete the course.</p>
+    <p class="intro">Paste a lesson link or a Boshlash link. Shared courses appear in the choice list for everyone.</p>
 
     <fieldset id="entry-modes">
       <legend>Add a course</legend>
@@ -197,7 +197,7 @@
       </div>
       <button id="submit" type="submit">Check course progress</button>
       <button id="automate" type="button" disabled>
-        Complete activities and request certificate
+        Start (Boshlash), complete activities, and request certificate
       </button>
       <div id="check-progress" hidden>
         <progress id="check-bar" max="100" aria-label="Status check progress"></progress>
@@ -250,7 +250,7 @@
           if (typeof item?.id === "string" && item.id && typeof item.name === "string" &&
               item.name) {
             setOption(item.id, item.name);
-            savedCourses.push({ id: item.id, name: item.name });
+            savedCourses.push({ id: item.id, name: item.name, url: typeof item.url === "string" ? item.url : "" });
           }
         }
       }
@@ -271,13 +271,16 @@
     courseSelect.addEventListener("change", () => {
       syncCourse();
       clearCourseLink();
+      recordCourseUse();
     });
 
-    function saveCourse(id, name) {
+    function saveCourse(id, name, url = "") {
       setOption(id, name);
       const saved = savedCourses.find(course => course.id === id);
-      if (saved) saved.name = name;
-      else savedCourses.push({ id, name });
+      if (saved) {
+        saved.name = name;
+        if (url) saved.url = url;
+      } else savedCourses.push({ id, name, url });
       try {
         localStorage.setItem(storageKey, JSON.stringify(savedCourses));
       } catch {
@@ -286,9 +289,47 @@
       courseSelect.options[0].text = "Choose a course";
     }
 
+    function selectedCourseMetadata() {
+      const saved = savedCourses.find(course => course.id === courseSelect.value);
+      return {
+        courseName: saved?.name || courseSelect.selectedOptions[0]?.text || `Course ${courseSelect.value}`,
+        courseUrl: saved?.url || "",
+      };
+    }
+
+    function recordCourseUse() {
+      if (!courseSelect.value) return;
+      const metadata = selectedCourseMetadata();
+      fetch("/api/courses/use", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "same-origin",
+        body: JSON.stringify({ courseId: courseSelect.value, name: metadata.courseName, url: metadata.courseUrl }),
+      }).catch(() => {});
+    }
+
+    fetch("/api/courses", { credentials: "same-origin", cache: "no-store" })
+      .then(response => response.ok ? response.json() : null)
+      .then(data => {
+        for (const course of data?.courses || []) {
+          setOption(String(course.course_id), course.name || `Course ${course.course_id}`);
+          const saved = savedCourses.find(item => item.id === String(course.course_id));
+          if (saved) {
+            saved.name = course.name || saved.name;
+            saved.url = course.url || saved.url || "";
+          } else {
+            savedCourses.push({ id: String(course.course_id), name: course.name, url: course.url || "" });
+          }
+        }
+        try { localStorage.setItem(storageKey, JSON.stringify(savedCourses)); } catch {}
+        syncCourse();
+      })
+      .catch(() => {});
+
     function selectCourse(id) {
       courseSelect.value = id;
       syncCourse();
+      recordCourseUse();
       if (!submit.disabled) clearResult();
     }
 
@@ -297,6 +338,9 @@
         const url = new URL(value.trim());
         const ids = url.searchParams.getAll("courseId");
         if (["https:", "http:"].includes(url.protocol) && ids.length === 1) return ids[0].trim();
+        if (!["https:", "http:"].includes(url.protocol)) return "";
+        const startCourse = url.pathname.match(/\/course\/startCourse\/(\d+)(?:\/|$)/i);
+        if (startCourse) return startCourse[1];
       } catch {
         // A partial URL has no usable course ID.
       }
@@ -326,7 +370,7 @@
       const fromUrl = courseIdFromUrl(url);
       if (!fromUrl && (url || !namedMode.checked)) {
         urlInput.setAttribute("aria-invalid", "true");
-        urlMessage.textContent = "Paste a full link with one courseId, such as ?courseId=114.";
+        urlMessage.textContent = "Use a lesson link with ?courseId=104 or a start link such as /course/startCourse/63.";
         return;
       }
       const id = fromUrl || idInput.value.trim();
@@ -336,10 +380,18 @@
           idInput.setCustomValidity("Use letters, numbers, hyphens or underscores for the course ID.");
         }
         if (!urlForm.reportValidity()) return;
-        saveCourse(id, nameInput.value.trim());
-      } else if (!hasCourse(id)) {
-        saveCourse(id, `Course ${id}`);
+        saveCourse(id, nameInput.value.trim(), url);
+      } else {
+        const existing = savedCourses.find(course => course.id === id);
+        saveCourse(id, existing?.name || `Course ${id}`, url);
       }
+      const saved = savedCourses.find(course => course.id === id);
+      fetch("/api/courses", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "same-origin",
+        body: JSON.stringify({ courseId: id, name: saved?.name || `Course ${id}`, url: saved?.url || url }),
+      }).catch(() => {});
       selectCourse(id);
       urlInput.removeAttribute("aria-invalid");
       urlMessage.textContent = `Selected course ID ${id}.`;
@@ -444,7 +496,7 @@
         await new Promise(resolve => setTimeout(resolve, 2000));
         const response = await fetch(`/api/automation-status?jobId=${encodeURIComponent(jobId)}`, {
           cache: "no-store",
-          credentials: "omit",
+          credentials: "same-origin",
           signal: AbortSignal.timeout(15000),
         });
         const data = await response.json();
@@ -472,9 +524,9 @@
         const response = await fetch("/api/automate-course", {
           method: "POST",
           headers: { Authorization: `Bearer ${value}`, "Content-Type": "application/json" },
-          body: JSON.stringify({ courseId, confirm: true }),
+          body: JSON.stringify({ courseId, confirm: true, ...selectedCourseMetadata() }),
           cache: "no-store",
-          credentials: "omit",
+          credentials: "same-origin",
           redirect: "error",
           signal: AbortSignal.timeout(180000),
         });
@@ -523,10 +575,6 @@
         return;
       }
 
-      if (location.origin !== "http://127.0.0.1:8765") {
-        showStatus("Start Python with --web and open http://127.0.0.1:8765.", "error");
-        return;
-      }
       const courseId = Number(courseSelect.value);
       if (!/^\d+$/.test(courseSelect.value) || !Number.isSafeInteger(courseId) || courseId < 1) {
         showStatus("Choose a course with a numeric ID.", "error");
@@ -544,9 +592,9 @@
         const response = await fetch("/api/course-progress", {
           method: "POST",
           headers: { Authorization: `Bearer ${value}`, "Content-Type": "application/json" },
-          body: JSON.stringify({ courseId }),
+          body: JSON.stringify({ courseId, ...selectedCourseMetadata() }),
           cache: "no-store",
-          credentials: "omit",
+          credentials: "same-origin",
           redirect: "error",
           signal: AbortSignal.timeout(25000),
         });
